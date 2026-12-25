@@ -846,15 +846,10 @@ function fbPush(){
     users:data.users||[]
   };
 
-  // 2) History month-wise split
-  var monthMap=_groupHistoryByMonth(data.history||{});
-  var monthKeys=Object.keys(monthMap);
-
+  // 2) History yahan se push NAHI hoti: har audit apni alag doc (audit_*) mein save hota hai
+  metaDoc.rev=Date.now();
   var batch=_fb.db.batch();
   batch.set(_fb.db.collection('hukm2').doc('meta'),metaDoc);
-  monthKeys.forEach(function(mk){
-    batch.set(_fb.db.collection('hukm2').doc('hist_'+mk),monthMap[mk]);
-  });
 
   batch.commit()
     .then(function(){
@@ -867,6 +862,27 @@ function fbPush(){
       toast('❌ Sync fail: '+e.message);
       console.error('push error:',e);
     });
+}
+
+// ── PER-AUDIT SAVE: har audit alag doc, purani hist_* docs sirf parhi jati hain ──
+function _audRef(mode,id){return _fb.db.collection('hukm2').doc('audit_'+mode+'_'+id);}
+function fbSaveAudit(mode,entry){
+  if(!_fb.db||!_fb.user){toast('⚠️ Audit cloud pe save nahi hua — dobara login karo');return;}
+  _audRef(mode,entry.id).set({mode:mode,id:entry.id,deleted:false,entry:JSON.parse(JSON.stringify(entry))})
+    .then(function(){toast('✅ Audit cloud pe save ho gaya');})
+    .catch(function(e){sdot('err');toast('❌ Audit save fail: '+e.message);console.error('audit save:',e);});
+}
+function fbDeleteAudit(mode,id){
+  if(!_fb.db||!_fb.user){toast('⚠️ Delete cloud pe nahi hua — dobara login karo');return;}
+  _audRef(mode,id).set({mode:mode,id:id,deleted:true},{merge:true})
+    .catch(function(e){sdot('err');toast('❌ Delete fail: '+e.message);});
+}
+function _mergeAudits(list,mode,docs){
+  var over={};
+  docs.forEach(function(d){if(d.mode===mode)over[d.id]=d;});
+  var out=list.filter(function(e){return !over[e.id];});
+  Object.keys(over).forEach(function(k){if(!over[k].deleted&&over[k].entry)out.push(over[k].entry);});
+  return out;
 }
 
 var _unsubscribe=null;
@@ -912,12 +928,17 @@ function fbPull(){
 
       var histActual=[];
       var histExpected=[];
-      var pending=months.length;
+      var pending=months.length+1;
+      var audDocs=[];
+      var loadFail=false;
       var done=0;
 
       function checkDone(){
         done++;
         if(done>=pending){
+          if(loadFail){sdot('err');toast('⚠️ History poori load nahi hui — page refresh karo');return;}
+          histActual=_mergeAudits(histActual,'actual',audDocs);
+          histExpected=_mergeAudits(histExpected,'expected',audDocs);
           // Date ke mutabiq sort karo
           histActual.sort(function(a,b){return b.date.localeCompare(a.date);});
           histExpected.sort(function(a,b){return b.date.localeCompare(a.date);});
@@ -939,8 +960,13 @@ function fbPull(){
             }
             checkDone();
           })
-          .catch(function(){checkDone();});
+          .catch(function(){loadFail=true;checkDone();});
       });
+
+      var idField=firebase.firestore.FieldPath.documentId();
+      _fb.db.collection('hukm2').where(idField,'>=','audit_').where(idField,'<','audit_\uf8ff').get()
+        .then(function(q){q.forEach(function(x){audDocs.push(x.data());});checkDone();})
+        .catch(function(e){loadFail=true;console.error('audit load:',e);checkDone();});
 
     } else {
       // Meta doc nahi — purana shared doc check karo (migration path)
@@ -2074,6 +2100,7 @@ function saveAudit(){
   };
   if(r.mode==='expected')DB.history.expected.push(entry);
   else DB.history.actual.push(entry);
+  fbSaveAudit(r.mode==='expected'?'expected':'actual',entry);
   dbSave();
   toast('✅ Saved to '+r.mode+' history!');
 }
@@ -2363,6 +2390,7 @@ function saveHistEdit(id,mode){
   entry.dateTo=dt||df;
   entry.date=dt&&dt!==df?df+' → '+dt:df;
   entry.notes=noteEl.value;
+  fbSaveAudit(mode,entry);
   dbSave();renderHist();toast('✅ Saved!');
 }
 window.saveHistEdit=saveHistEdit;
@@ -2442,12 +2470,14 @@ function recalcHistBrand(hid,mode,bi){
     ft.tax+=b.tax||0;ft.dc+=b.dc||0;ft.ad+=b.ad||0;ft.comm+=b.comm||0;ft.profit+=b.profit||0;
   });
   entry.tot=ft;
+  fbSaveAudit(mode,entry);
   dbSave();
 }
 window.recalcHistBrand=recalcHistBrand;
 function delHist(id,mode){
   if(!confirm('Delete?'))return;
   DB.history[mode]=(DB.history[mode]||[]).filter(function(h){return h.id!==id;});
+  fbDeleteAudit(mode,id);
   dbSave();renderHist();
 }
 function exportHist(id,mode){
